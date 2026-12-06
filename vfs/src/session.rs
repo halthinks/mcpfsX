@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use tokio::sync::watch;
@@ -10,6 +11,122 @@ use tokio::task::JoinSet;
 use crate::{mcp, tree};
 
 const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
+const CALL_TIMEOUT_ENV: &str = "MCPFS_CALL_TIMEOUT_MS";
+const READ_TIMEOUT_ENV: &str = "MCPFS_READ_TIMEOUT_MS";
+const MAX_WATCHED_ENV: &str = "MCPFS_MAX_WATCHED";
+
+pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_millis(1_800_000);
+pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_millis(30_000);
+pub const DEFAULT_MAX_WATCHED: usize = crate::cache::DEFAULT_MAX_WATCHED;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct MountConfig {
+    pub call_timeout: Duration,
+    pub read_timeout: Duration,
+    pub max_watched: usize,
+}
+
+impl Default for MountConfig {
+    fn default() -> Self {
+        Self {
+            call_timeout: DEFAULT_CALL_TIMEOUT,
+            read_timeout: DEFAULT_READ_TIMEOUT,
+            max_watched: DEFAULT_MAX_WATCHED,
+        }
+    }
+}
+
+fn parse_positive_u64(raw: &str, label: &str) -> Result<u64> {
+    let value: u64 = raw
+        .parse()
+        .with_context(|| format!("{label} requires a positive integer"))?;
+    ensure!(value >= 1, "{label} must be at least 1");
+    Ok(value)
+}
+
+fn parse_positive_usize(raw: &str, label: &str) -> Result<usize> {
+    let value: usize = raw
+        .parse()
+        .with_context(|| format!("{label} requires a positive integer"))?;
+    ensure!(value >= 1, "{label} must be at least 1");
+    Ok(value)
+}
+
+impl MountConfig {
+    pub fn from_env() -> Result<Self> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    pub(crate) fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let mut config = Self::default();
+        if let Some(raw) = lookup(CALL_TIMEOUT_ENV).filter(|s| !s.is_empty()) {
+            config.call_timeout =
+                Duration::from_millis(parse_positive_u64(&raw, CALL_TIMEOUT_ENV)?);
+        }
+        if let Some(raw) = lookup(READ_TIMEOUT_ENV).filter(|s| !s.is_empty()) {
+            config.read_timeout =
+                Duration::from_millis(parse_positive_u64(&raw, READ_TIMEOUT_ENV)?);
+        }
+        if let Some(raw) = lookup(MAX_WATCHED_ENV).filter(|s| !s.is_empty()) {
+            config.max_watched = parse_positive_usize(&raw, MAX_WATCHED_ENV)?;
+        }
+        Ok(config)
+    }
+}
+
+fn consume_mount_flag<'a>(
+    args: &'a [OsString],
+    config: &mut MountConfig,
+) -> Result<Option<&'a [OsString]>> {
+    let Some(first) = args.first().and_then(|arg| arg.to_str()) else {
+        return Ok(None);
+    };
+    if let Some((flag, inline)) = first.split_once('=') {
+        match flag {
+            "--call-timeout-ms" => {
+                config.call_timeout =
+                    Duration::from_millis(parse_positive_u64(inline, "--call-timeout-ms")?);
+                return Ok(Some(&args[1..]));
+            }
+            "--read-timeout-ms" => {
+                config.read_timeout =
+                    Duration::from_millis(parse_positive_u64(inline, "--read-timeout-ms")?);
+                return Ok(Some(&args[1..]));
+            }
+            "--max-watched" => {
+                config.max_watched = parse_positive_usize(inline, "--max-watched")?;
+                return Ok(Some(&args[1..]));
+            }
+            _ => return Ok(None),
+        }
+    }
+    match first {
+        "--call-timeout-ms" | "--read-timeout-ms" | "--max-watched" => {
+            let [_, value, tail @ ..] = args else {
+                bail!("{first} requires a value");
+            };
+            let raw = value
+                .to_str()
+                .with_context(|| format!("{first} value must be UTF-8"))?;
+            match first {
+                "--call-timeout-ms" => {
+                    config.call_timeout =
+                        Duration::from_millis(parse_positive_u64(raw, first)?);
+                }
+                "--read-timeout-ms" => {
+                    config.read_timeout =
+                        Duration::from_millis(parse_positive_u64(raw, first)?);
+                }
+                "--max-watched" => {
+                    config.max_watched = parse_positive_usize(raw, first)?;
+                }
+                _ => unreachable!(),
+            }
+            Ok(Some(tail))
+        }
+        _ => Ok(None),
+    }
+}
 
 pub struct Server {
     name: Option<String>,
@@ -100,26 +217,67 @@ impl Server {
 }
 
 pub fn parse_mount(args: &[OsString]) -> Result<(&Path, Vec<Server>)> {
-    match args {
-        [mount, flag, specs @ ..] if flag == "--server" => {
-            let mut names = HashSet::new();
-            let mut servers = Vec::new();
-            for spec in specs.split(|arg| arg == "--server") {
-                let [name, uri, options @ ..] = spec else {
-                    bail!("--server requires NAME and URI");
-                };
-                let name = name.to_str().context("server name must be UTF-8")?;
-                ensure!(!name.is_empty(), "server name must not be empty");
-                ensure!(names.insert(name), "duplicate server name {name}");
-                servers.push(Server::parse(Some(name.into()), uri, options)?);
-            }
-            Ok((Path::new(mount), servers))
-        }
-        [uri, mount, options @ ..] => {
-            Ok((Path::new(mount), vec![Server::parse(None, uri, options)?]))
-        }
-        _ => bail!("expected MCP server options"),
+    let (mount, servers, _) = parse_mount_with_lookup(args, |_| None)?;
+    Ok((mount, servers))
+}
+
+pub fn parse_mount_with_config(args: &[OsString]) -> Result<(&Path, Vec<Server>, MountConfig)> {
+    parse_mount_with_lookup(args, |key| std::env::var(key).ok())
+}
+
+fn parse_mount_with_lookup<'a>(
+    mut args: &'a [OsString],
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<(&'a Path, Vec<Server>, MountConfig)> {
+    let mut config = MountConfig::from_lookup(lookup)?;
+    while let Some(rest) = consume_mount_flag(args, &mut config)? {
+        args = rest;
     }
+    let [first, tail @ ..] = args else {
+        bail!("expected MCP server options");
+    };
+    let mut after_first = tail;
+    while let Some(rest) = consume_mount_flag(after_first, &mut config)? {
+        after_first = rest;
+    }
+    if let [flag, specs @ ..] = after_first
+        && flag == "--server"
+    {
+        let mut names = HashSet::new();
+        let mut servers = Vec::new();
+        for spec in specs.split(|arg| arg == "--server") {
+            let [name, uri, options @ ..] = spec else {
+                bail!("--server requires NAME and URI");
+            };
+            let name = name.to_str().context("server name must be UTF-8")?;
+            ensure!(!name.is_empty(), "server name must not be empty");
+            ensure!(names.insert(name), "duplicate server name {name}");
+            servers.push(Server::parse(Some(name.into()), uri, options)?);
+        }
+        return Ok((Path::new(first), servers, config));
+    }
+    let [uri, mount, options @ ..] = args else {
+        bail!("expected MCP server options");
+    };
+    let mut filtered = Vec::with_capacity(options.len());
+    let mut cursor = options;
+    while !cursor.is_empty() {
+        if cursor[0] == "--" {
+            filtered.extend_from_slice(cursor);
+            break;
+        }
+        if let Some(rest) = consume_mount_flag(cursor, &mut config)? {
+            cursor = rest;
+        } else {
+            filtered.push(cursor[0].clone());
+            cursor = &cursor[1..];
+        }
+    }
+    Ok((
+        Path::new(mount),
+        vec![Server::parse(None, uri, &filtered)?],
+        config,
+    ))
 }
 
 struct StartupFailure {
@@ -134,9 +292,16 @@ async fn start_server(
     mut cancelled: watch::Receiver<()>,
     helper: &Path,
     paths: tree::Paths,
+    max_watched: usize,
 ) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
     let label = server.name.as_deref().unwrap_or("MCP server");
-    let connect = mcp::connect(&server.uri, &server.command, token.as_deref(), token_envs);
+    let connect = mcp::connect_with_max_watched(
+        &server.uri,
+        &server.command,
+        token.as_deref(),
+        token_envs,
+        max_watched,
+    );
     let service = tokio::select! {
         biased;
         _ = cancelled.changed() => Err(anyhow!("startup cancelled")),
@@ -188,9 +353,18 @@ async fn stop_servers(services: Vec<mcp::Session>) -> Result<()> {
     stopped.context("closing MCP sessions")
 }
 
+#[cfg(test)]
 pub(crate) async fn start_servers(
     servers: Vec<Server>,
     helper: &Path,
+) -> Result<(tree::Tree, Sessions)> {
+    start_servers_with_config(servers, helper, MountConfig::default()).await
+}
+
+pub(crate) async fn start_servers_with_config(
+    servers: Vec<Server>,
+    helper: &Path,
+    config: MountConfig,
 ) -> Result<(tree::Tree, Sessions)> {
     ensure!(!servers.is_empty(), "at least one MCP server is required");
     ensure!(
@@ -210,6 +384,7 @@ pub(crate) async fn start_servers(
         .collect();
     let (cancel, cancelled) = watch::channel(());
     let mut pending = JoinSet::new();
+    let max_watched = config.max_watched;
     for (index, ((server, token), paths)) in servers.into_iter().zip(tokens).zip(paths).enumerate()
     {
         let token_envs = token_envs.clone();
@@ -218,7 +393,16 @@ pub(crate) async fn start_servers(
         pending.spawn(async move {
             (
                 index,
-                start_server(server, token, &token_envs, cancelled, &helper, paths).await,
+                start_server(
+                    server,
+                    token,
+                    &token_envs,
+                    cancelled,
+                    &helper,
+                    paths,
+                    max_watched,
+                )
+                .await,
             )
         });
     }
@@ -388,5 +572,79 @@ mod tests {
                 .to_string()
                 .contains("duplicate server name")
         );
+    }
+
+    #[test]
+    fn mount_config_parses_env_and_cli_overrides_without_touching_child_argv() {
+        let env_cfg = MountConfig::from_lookup(|key| match key {
+            "MCPFS_CALL_TIMEOUT_MS" => Some("600000".into()),
+            "MCPFS_READ_TIMEOUT_MS" => Some("15000".into()),
+            "MCPFS_MAX_WATCHED" => Some("32".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(env_cfg.call_timeout, Duration::from_millis(600_000));
+        assert_eq!(env_cfg.read_timeout, Duration::from_millis(15_000));
+        assert_eq!(env_cfg.max_watched, 32);
+
+        let named_args = [
+            "--call-timeout-ms",
+            "1800000",
+            "/mount",
+            "--read-timeout-ms=45000",
+            "--max-watched",
+            "64",
+            "--server",
+            "textpcb",
+            "stdio://",
+            "--command",
+            "python3",
+            "server.py",
+            "--call-timeout-ms",
+            "999",
+        ]
+        .map(OsString::from);
+        let (mount, servers, cfg) = parse_mount_with_lookup(&named_args, |_| None).unwrap();
+        assert_eq!(mount, Path::new("/mount"));
+        assert_eq!(cfg.call_timeout, Duration::from_millis(1_800_000));
+        assert_eq!(cfg.read_timeout, Duration::from_millis(45_000));
+        assert_eq!(cfg.max_watched, 64);
+        assert_eq!(
+            servers[0].command,
+            ["python3", "server.py", "--call-timeout-ms", "999"]
+        );
+
+        let single_args = [
+            "stdio://",
+            "/mount",
+            "--call-timeout-ms",
+            "90000",
+            "--resource",
+            "skill://textpcb/SKILL.md",
+            "--",
+            "python3",
+            "--max-watched",
+            "3",
+        ]
+        .map(OsString::from);
+        let (_, single_servers, single_cfg) =
+            parse_mount_with_lookup(&single_args, |_| None).unwrap();
+        assert_eq!(single_cfg.call_timeout, Duration::from_millis(90_000));
+        assert_eq!(single_cfg.read_timeout, DEFAULT_READ_TIMEOUT);
+        assert_eq!(single_cfg.max_watched, DEFAULT_MAX_WATCHED);
+        assert_eq!(single_servers[0].resources, ["skill://textpcb/SKILL.md"]);
+        assert_eq!(
+            single_servers[0].command,
+            ["python3", "--max-watched", "3"]
+        );
+
+        for invalid in [
+            ["--call-timeout-ms", "0", "stdio://", "/mount"],
+            ["--read-timeout-ms", "abc", "stdio://", "/mount"],
+            ["--max-watched", "0", "stdio://", "/mount"],
+        ] {
+            let mapped = invalid.map(OsString::from);
+            assert!(parse_mount_with_lookup(&mapped, |_| None).is_err());
+        }
     }
 }
