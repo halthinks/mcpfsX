@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::thread;
 
 use anyhow::{Context, Result, ensure};
-use mcpfs_vfs::{OpenLimits, Vfs, parse_mount};
+use mcpfs_vfs::{OpenLimits, Vfs, parse_mount_with_config};
 use signal_hook_registry::SigId;
 use tokio::io::AsyncReadExt;
 use tokio::runtime::Runtime;
@@ -20,8 +20,8 @@ use tokio::sync::oneshot;
 use vhost::vhost_user::Listener;
 
 const USAGE: &str = "Usage:
-  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] URL SOCKET [options]
-  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] SOCKET --server NAME URL [options] ...
+  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--call-timeout-ms MS] [--read-timeout-ms MS] [--max-watched N] URL SOCKET [options]
+  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--call-timeout-ms MS] [--read-timeout-ms MS] [--max-watched N] SOCKET --server NAME URL [options] ...
 
 Use the existing mcpfs mount options with a Unix socket path in place of the
 mountpoint. PATH is the absolute path to the mcpfs helper inside the guest.
@@ -98,7 +98,7 @@ impl ShutdownSignals {
                         libc::MSG_DONTWAIT | libc::MSG_NOSIGNAL,
                     );
                 })
-            }?);
+            })?);
         }
         Ok((handlers, receiver))
     }
@@ -110,6 +110,56 @@ impl Drop for ShutdownSignals {
             signal_hook_registry::unregister(id);
         }
     }
+}
+
+fn split_daemon_ids(args: &[OsString], mut uid: u32, mut gid: u32) -> Result<(u32, u32, Vec<OsString>)> {
+    let mut forwarded = Vec::with_capacity(args.len());
+    let mut cursor = args;
+    while !cursor.is_empty() {
+        if matches!(cursor[0].to_str(), Some("--server" | "--" | "--command")) {
+            forwarded.extend_from_slice(cursor);
+            break;
+        }
+        match cursor {
+            [flag, value, rest @ ..] if flag == "--uid" || flag == "--gid" => {
+                let parsed: u32 = value
+                    .to_str()
+                    .and_then(|v| v.parse().ok())
+                    .with_context(|| format!("{} requires a numeric ID", flag.to_string_lossy()))?;
+                if flag == "--uid" {
+                    uid = parsed;
+                } else {
+                    gid = parsed;
+                }
+                cursor = rest;
+            }
+            [flag, value, rest @ ..]
+                if matches!(
+                    flag.to_str(),
+                    Some("--call-timeout-ms" | "--read-timeout-ms" | "--max-watched")
+                ) =>
+            {
+                forwarded.push(flag.clone());
+                forwarded.push(value.clone());
+                cursor = rest;
+            }
+            [inline, rest @ ..]
+                if inline.to_str().is_some_and(|s| {
+                    s.starts_with("--call-timeout-ms=")
+                        || s.starts_with("--read-timeout-ms=")
+                        || s.starts_with("--max-watched=")
+                }) =>
+            {
+                forwarded.push(inline.clone());
+                cursor = rest;
+            }
+            _ => {
+                forwarded.extend_from_slice(cursor);
+                break;
+            }
+        }
+    }
+    Ok((uid, gid, forwarded))
 }
 
 fn run(args: &[OsString]) -> Result<ExitCode> {
@@ -128,21 +178,9 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
     );
 
     // SAFETY: these getters take no arguments and always succeed.
-    let (mut uid, mut gid) = unsafe { (libc::geteuid(), libc::getegid()) };
-    let mut mount_args = rest;
-    while let [flag, value, rest @ ..] = mount_args {
-        let id = match flag.to_str() {
-            Some("--uid") => &mut uid,
-            Some("--gid") => &mut gid,
-            _ => break,
-        };
-        *id = value
-            .to_str()
-            .and_then(|value| value.parse().ok())
-            .with_context(|| format!("{} requires a numeric ID", flag.to_string_lossy()))?;
-        mount_args = rest;
-    }
-    let (socket, servers) = parse_mount(mount_args)?;
+    let (default_uid, default_gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+    let (uid, gid, mount_args) = split_daemon_ids(rest, default_uid, default_gid)?;
+    let (socket, servers, config) = parse_mount_with_config(&mount_args)?;
     let (_signals, shutdown) = ShutdownSignals::register()?;
     let (socket, mut listener) = Socket::bind(socket)?;
 
@@ -161,7 +199,7 @@ fn run(args: &[OsString]) -> Result<ExitCode> {
         let (vfs, sessions) = tokio::select! {
             biased;
             signal = &mut shutdown => return signal,
-            result = Vfs::connect(servers, helper, Some(OPEN_LIMITS)) => result?,
+            result = Vfs::connect_with_config(servers, helper, Some(OPEN_LIMITS), config) => result?,
         };
         let fs = fs::GuestFs::new(vfs, runtime.handle().clone(), uid, gid);
         let serve = async move {
@@ -196,5 +234,41 @@ fn main() -> ExitCode {
             eprintln!("mcpfs-virtiofs: {error:#}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn daemon_id_flags_interleave_with_mount_config_flags() {
+        let args = [
+            "--call-timeout-ms",
+            "1800000",
+            "--uid",
+            "1000",
+            "--read-timeout-ms=30000",
+            "--gid",
+            "1001",
+            "--max-watched",
+            "64",
+            "/tmp/mcpfs.sock",
+            "--server",
+            "textpcb",
+            "stdio://",
+            "--command",
+            "python3",
+            "server.py",
+        ]
+        .map(OsString::from);
+        let (uid, gid, forwarded) = split_daemon_ids(&args, 0, 0).unwrap();
+        assert_eq!(uid, 1000);
+        assert_eq!(gid, 1001);
+        let (sock, _, cfg) = parse_mount_with_config(&forwarded).unwrap();
+        assert_eq!(sock, Path::new("/tmp/mcpfs.sock"));
+        assert_eq!(cfg.call_timeout.as_millis(), 1_800_000);
+        assert_eq!(cfg.read_timeout.as_millis(), 30_000);
+        assert_eq!(cfg.max_watched, 64);
     }
 }

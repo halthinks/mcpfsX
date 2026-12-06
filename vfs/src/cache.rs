@@ -10,9 +10,11 @@ use crate::mcp::{self, Client};
 use crate::tree::Resource;
 
 pub(crate) const TTL: Duration = Duration::from_secs(30);
+pub(crate) const DEFAULT_MAX_WATCHED: usize = 8;
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_ENTRIES: usize = 256;
-const MAX_WATCHED: usize = 8;
+#[cfg(test)]
+const MAX_WATCHED: usize = DEFAULT_MAX_WATCHED;
 
 pub(crate) type ReadInterests = watch::Receiver<VecDeque<Arc<str>>>;
 
@@ -97,13 +99,52 @@ impl State {
 }
 
 /// Private to a server session. Aliases with the same integrity requirements share reads.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(crate) struct Cache {
     state: Arc<Mutex<State>>,
     interests: Arc<OnceLock<watch::Sender<VecDeque<Arc<str>>>>>,
+    max_watched: usize,
+}
+
+impl Default for Cache {
+    fn default() -> Self {
+        Self::with_max_watched(DEFAULT_MAX_WATCHED)
+    }
+}
+
+struct PendingRead<'a> {
+    cache: &'a Cache,
+    resource: &'a Resource,
+    slot: Option<Arc<OnceCell<Data>>>,
+}
+
+impl Drop for PendingRead<'_> {
+    fn drop(&mut self) {
+        let Some(slot) = self.slot.take() else {
+            return;
+        };
+        let mut state = self.cache.state.lock().unwrap();
+        if slot.get().is_none()
+            && state
+                .pending
+                .get(self.resource)
+                .is_some_and(|pending| Arc::ptr_eq(pending, &slot))
+            && Arc::strong_count(&slot) == 2
+        {
+            state.pending.remove(self.resource);
+        }
+    }
 }
 
 impl Cache {
+    pub(crate) fn with_max_watched(max_watched: usize) -> Self {
+        Self {
+            state: Arc::default(),
+            interests: Arc::default(),
+            max_watched: max_watched.max(1),
+        }
+    }
+
     pub(crate) fn clear(&self) {
         let stale = std::mem::take(&mut *self.state.lock().unwrap());
         drop(stale);
@@ -136,14 +177,15 @@ impl Cache {
         };
         if data.ttl.is_zero() || data.retained_bytes() > MAX_BYTES || interests.is_closed() {
             return;
-        }
+        };
+        let max_watched = self.max_watched;
         interests.send_if_modified(|recent| {
             if let Some(index) = recent.iter().position(|key| key.as_ref() == uri) {
                 let key = recent.remove(index).unwrap();
                 recent.push_back(key);
                 return false;
             }
-            if recent.len() == MAX_WATCHED {
+            while recent.len() >= max_watched {
                 recent.pop_front();
             }
             recent.push_back(Arc::from(uri));
@@ -151,8 +193,15 @@ impl Cache {
         });
     }
 
-    pub(crate) async fn read(&self, client: &Client, resource: &Resource) -> Result<Data> {
-        let data = self.get(resource, mcp::read(client, resource)).await?;
+    pub(crate) async fn read_with_timeout(
+        &self,
+        client: &Client,
+        resource: &Resource,
+        deadline: Duration,
+    ) -> Result<Data> {
+        let data = self
+            .get(resource, mcp::read_with_timeout(client, resource, deadline))
+            .await?;
         self.record_read(&resource.uri, &data);
         Ok(data)
     }
@@ -175,7 +224,19 @@ impl Cache {
                 slot
             }
         };
-        let result = slot.get_or_try_init(|| load).await.cloned();
+        let mut guard = PendingRead {
+            cache: self,
+            resource,
+            slot: Some(slot),
+        };
+        let result = guard
+            .slot
+            .as_ref()
+            .unwrap()
+            .get_or_try_init(|| load)
+            .await
+            .cloned();
+        let slot = guard.slot.take().unwrap();
         let mut state = self.state.lock().unwrap();
         // A write or notification can detach this fetch. On error, keep a
         // shared slot until a waiting reader has had a chance to refill it.
@@ -192,6 +253,31 @@ impl Cache {
             }
         }
         result
+    }
+}
+
+#[cfg(test)]
+impl Cache {
+    pub(crate) fn insert_for_test(&self, resource: Resource, bytes: &[u8]) {
+        let payload = Data {
+            bytes: bytes.into(),
+            mime: Some("text/plain".into()),
+            ttl: TTL,
+            digest: [0; 32],
+            fetched: FetchTime::now(),
+        };
+        self.state
+            .lock()
+            .unwrap()
+            .insert(resource, &payload, Instant::now());
+    }
+
+    pub(crate) fn has_cached_for_test(&self, resource: &Resource) -> bool {
+        self.state
+            .lock()
+            .unwrap()
+            .cached(resource, Instant::now())
+            .is_some()
     }
 }
 
