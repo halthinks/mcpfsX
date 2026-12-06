@@ -28,6 +28,42 @@ impl Work {
     }
 }
 
+fn decode_fragment_pointer(fragment: &str, work: &mut Work) -> Option<String> {
+    work.charge(fragment.len())?;
+    if !fragment.is_empty() && !fragment.starts_with('/') {
+        return None;
+    }
+    if !fragment.as_bytes().contains(&b'%') {
+        return Some(fragment.to_owned());
+    }
+    let bytes = fragment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hi = char::from(*bytes.get(index + 1)?).to_digit(16)?;
+            let lo = char::from(*bytes.get(index + 2)?).to_digit(16)?;
+            decoded.push(((hi << 4) | lo) as u8);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn resolve_local_ref<'a>(
+    schema: &'a Value,
+    root: &'a Value,
+    work: &mut Work,
+) -> Option<(String, &'a Value)> {
+    let raw = schema["$ref"].as_str()?.strip_prefix('#')?;
+    let pointer = decode_fragment_pointer(raw, work)?;
+    let target = root.pointer(&pointer)?;
+    Some((pointer, target))
+}
+
 // A hint controls CLI conversion only. The server still validates the full JSON Schema.
 fn type_hint(schema: &Value, root: &Value, work: &mut Work) -> Option<String> {
     // Local references can be recursive or shared across many branches.
@@ -43,13 +79,44 @@ fn declared_type(value: &Value) -> Option<String> {
     }
 }
 
+fn narrow_atomic<'a>(left: &'a str, right: &'a str) -> Option<&'a str> {
+    if left == right {
+        Some(left)
+    } else if matches!((left, right), ("number", "integer") | ("integer", "number")) {
+        Some("integer")
+    } else {
+        None
+    }
+}
+
+fn intersect_types(mut hints: impl Iterator<Item = String>) -> Option<String> {
+    let first = hints.next()?;
+    let mut current: BTreeSet<String> = first.split('|').map(str::to_owned).collect();
+    for hint in hints {
+        let rhs: Vec<&str> = hint.split('|').collect();
+        let mut narrowed = BTreeSet::new();
+        for left in &current {
+            for &right in &rhs {
+                if let Some(atom) = narrow_atomic(left, right) {
+                    narrowed.insert(atom.to_owned());
+                }
+            }
+        }
+        if narrowed.is_empty() {
+            return None;
+        }
+        current = narrowed;
+    }
+    (!current.is_empty()).then(|| current.into_iter().collect::<Vec<_>>().join("|"))
+}
+
 fn infer(schema: &Value, root: &Value, budget: &mut usize, work: &mut Work) -> Option<String> {
     work.charge(1)?;
     *budget = budget.checked_sub(1)?;
     let direct = infer_direct(schema, root, budget, work);
     let conjuncts = schema["allOf"].as_array().map_or(&[][..], Vec::as_slice);
     work.charge(conjuncts.len())?;
-    agreed_type(
+    intersect_types(
         direct.into_iter().chain(
             conjuncts
                 .iter()
@@ -71,9 +138,9 @@ fn infer_direct(
             types.iter().map(declared_type).collect::<Option<_>>()?
         }
         _ => {
-            if let Some(pointer) = schema["$ref"].as_str().and_then(|s| s.strip_prefix('#')) {
-                work.charge(pointer.len())?;
-                return infer(root.pointer(pointer)?, root, budget, work);
+            if schema.get("$ref").is_some() {
+                let (_, target) = resolve_local_ref(schema, root, work)?;
+                return infer(target, root, budget, work);
             }
             if let Some(choices) = schema["oneOf"]
                 .as_array()
@@ -97,18 +164,21 @@ fn infer_direct(
     (!types.is_empty()).then(|| types.into_iter().collect::<Vec<_>>().join("|"))
 }
 
-fn agreed_type(mut hints: impl Iterator<Item = String>) -> Option<String> {
-    let first = hints.next()?;
-    hints.all(|hint| hint == first).then_some(first)
-}
-
-// Constraints in an allOf apply unconditionally. Leave alternatives, references
-// at the object level, and pattern matching to the server.
-fn clauses<'a>(schema: &'a Value, work: &mut Work) -> Option<Vec<&'a Value>> {
+// Constraints in an allOf and local object-level $ref targets apply unconditionally.
+// Leave alternatives and pattern matching to the server.
+fn clauses<'a>(schema: &'a Value, root: &'a Value, work: &mut Work) -> Option<Vec<&'a Value>> {
     let mut clauses = vec![schema];
+    let mut seen_refs = BTreeSet::new();
     let mut index = 0;
-    while let Some(schema) = clauses.get(index) {
-        if let Some(children) = schema["allOf"].as_array() {
+    while let Some(&clause) = clauses.get(index) {
+        if clause.get("$ref").is_some()
+            && let Some((pointer, target)) = resolve_local_ref(clause, root, work)
+            && seen_refs.insert(pointer)
+        {
+            work.charge(1)?;
+            clauses.push(target);
+        }
+        if let Some(children) = clause["allOf"].as_array() {
             work.charge(children.len())?;
             clauses.extend(children);
         }
@@ -156,13 +226,15 @@ fn is_composed(schema: &Value) -> bool {
 }
 
 fn option_type(specs: &[&Value], root: &Value, composed: bool, work: &mut Work) -> String {
-    agreed_type(specs.iter().filter_map(|spec| type_hint(spec, root, work))).unwrap_or_else(|| {
-        if composed || specs.iter().any(|spec| is_composed(spec)) {
-            "json-only".into()
-        } else {
-            "auto".into()
-        }
-    })
+    intersect_types(specs.iter().filter_map(|spec| type_hint(spec, root, work))).unwrap_or_else(
+        || {
+            if composed || specs.iter().any(|spec| is_composed(spec)) {
+                "json-only".into()
+            } else {
+                "auto".into()
+            }
+        },
+    )
 }
 
 pub(super) struct Options<'a> {
@@ -174,7 +246,7 @@ pub(super) fn option_types(schema: &Value, limit: usize) -> Option<Options<'_>> 
     let mut work = Work(Some(limit));
     let composed = is_composed(schema);
     let mut fields = BTreeMap::new();
-    for (name, specs) in properties(&clauses(schema, &mut work)?, &mut work)? {
+    for (name, specs) in properties(&clauses(schema, schema, &mut work)?, &mut work)? {
         let hint = option_type(&specs, schema, composed, &mut work);
         work.0?;
         fields.insert(name, hint);
@@ -271,20 +343,33 @@ fn sorted_fields(v: &Value) -> Vec<(&String, &Value)> {
     fields
 }
 
+fn non_negative_integer(value: &Value) -> Option<u64> {
+    value.as_u64().or_else(|| {
+        value
+            .as_f64()
+            .filter(|n| n.is_finite() && *n >= 0.0 && n.fract() == 0.0 && *n <= u64::MAX as f64)
+            .map(|n| n as u64)
+    })
+}
+
 // Only infer a bare call for a plain argument object. A schema with no properties
 // can still require input through required, minProperties, a reference or a composition.
 pub(super) fn defaults_to_empty_object(input: &Value) -> bool {
     input["type"] == "object"
         && input.as_object().is_some_and(|schema| {
             schema.iter().all(|(key, value)| match key.as_str() {
-                "type" | "$schema" | "$id" | "$comment" | "$defs" | "definitions" | "title"
-                | "description" | "default" | "examples" | "deprecated" | "readOnly"
-                | "writeOnly" => true,
+                "type" | "$schema" | "$id" | "$anchor" | "$comment" | "$defs" | "definitions"
+                | "title" | "description" | "default" | "examples" | "deprecated" | "readOnly"
+                | "writeOnly" | "propertyNames" => true,
                 "properties" | "patternProperties" => {
                     value.as_object().is_some_and(|p| p.is_empty())
                 }
                 "required" => value.as_array().is_some_and(Vec::is_empty),
-                "additionalProperties" => value.is_boolean(),
+                "additionalProperties" | "unevaluatedProperties" => {
+                    value.is_boolean() || value.is_object()
+                }
+                "minProperties" => non_negative_integer(value) == Some(0),
+                "maxProperties" => non_negative_integer(value).is_some(),
                 _ => false,
             })
         })
@@ -330,9 +415,10 @@ fn schema(
     work: &mut Work,
 ) -> fmt::Result {
     work.charge(1).ok_or(fmt::Error)?;
+    let clauses = clauses(value, root, work).ok_or(fmt::Error)?;
     // Top-level input properties are the tool's arguments. Nested objects and
     // the result schema describe actual values and retain their type heading.
-    let indent = if flags && value["type"] == "object" {
+    let indent = if flags && (value["type"] == "object" || clauses.iter().any(|c| c["type"] == "object")) {
         indent
     } else {
         let kind = match value.as_bool() {
@@ -349,7 +435,6 @@ fn schema(
         line(out, indent, description)?;
     }
     work.0.ok_or(fmt::Error)?;
-    let clauses = clauses(value, work).ok_or(fmt::Error)?;
     let properties = properties(&clauses, work).ok_or(fmt::Error)?;
     let required: BTreeSet<_> = clauses
         .iter()
@@ -470,7 +555,8 @@ fn render(
     writeln!(out, "\nSYNOPSIS\n  {command} --help")?;
     if default_empty {
         writeln!(out, "  {command} [--pretty]")?;
-    } else if has_named_options {
+    }
+    if has_named_options {
         writeln!(out, "  {command} [--pretty] TOOL_OPTIONS")?;
     }
     write!(
@@ -506,6 +592,8 @@ fn render(
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     #[test]
@@ -514,5 +602,78 @@ mod tests {
         // Three nodes, four key bytes, five UTF-8 bytes in the enum value.
         assert!(fits_help_budget(&schema, &mut 12, 0));
         assert!(!fits_help_budget(&schema, &mut 11, 0));
+    }
+
+    #[test]
+    fn percent_encoded_and_root_refs_resolve_cleanly_without_cycles() {
+        let schema = json!({
+            "$ref": "#/$defs/Board%20Args",
+            "$defs": {
+                "Board Args": {
+                    "type": "object",
+                    "required": ["layers"],
+                    "properties": {
+                        "layers": {"$ref": "#/$defs/caf%C3%A9%25count"},
+                        "label": {"type": "string"}
+                    }
+                },
+                "café%count": {"type": "integer"}
+            }
+        });
+        let options = option_types(&schema, 4096).unwrap();
+        assert_eq!(options.fields["layers"], "integer");
+        assert_eq!(options.fields["label"], "string");
+
+        let cyclic = json!({
+            "$ref": "#/$defs/A",
+            "$defs": {
+                "A": {"$ref": "#/$defs/B", "properties": {"x": {"type": "boolean"}}},
+                "B": {"$ref": "#/$defs/A"}
+            }
+        });
+        let cyc_opts = option_types(&cyclic, 4096).unwrap();
+        assert_eq!(cyc_opts.fields["x"], "boolean");
+    }
+
+    #[test]
+    fn all_of_narrows_intersecting_type_sets_and_rejects_disjoint_types() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "narrow_union": {
+                    "type": ["integer", "string"],
+                    "allOf": [{"type": "string"}]
+                },
+                "int_from_num": {
+                    "type": "number",
+                    "allOf": [{"type": "integer"}]
+                },
+                "conflict": {
+                    "type": "string",
+                    "allOf": [{"type": "integer"}]
+                }
+            }
+        });
+        let options = option_types(&schema, 4096).unwrap();
+        assert_eq!(options.fields["narrow_union"], "string");
+        assert_eq!(options.fields["int_from_num"], "integer");
+        assert_eq!(options.fields["conflict"], "json-only");
+    }
+
+    #[test]
+    fn empty_object_accepts_benign_constraints_and_emits_tool_options_synopsis() {
+        let schema = json!({
+            "type": "object",
+            "minProperties": 0,
+            "maxProperties": 10,
+            "additionalProperties": {"type": "string"}
+        });
+        assert!(defaults_to_empty_object(&schema));
+        let desc = json!({"name": "probe", "inputSchema": schema});
+        let options = option_types(&desc["inputSchema"], 4096).unwrap();
+        let mut bytes = Vec::new();
+        write_header(&mut bytes, "probe", &desc, true, Some(&options), 16384);
+        let rendered = String::from_utf8(bytes).unwrap();
+        assert!(rendered.contains("#   probe [--pretty]\n#   probe [--pretty] TOOL_OPTIONS\n"));
     }
 }
