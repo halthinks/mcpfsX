@@ -1,14 +1,27 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if (( $# < 2 )); then
-  echo 'usage: mount SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]' >&2
-  echo '       mount MOUNTPOINT --server NAME URI [OPTIONS...] [--server NAME URI ...]' >&2
+  echo 'usage: mount [--offline] SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]' >&2
+  echo '       mount [--offline] MOUNTPOINT --server NAME URI [OPTIONS...] [--server NAME URI ...]' >&2
   exit 2
 fi
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
-if [[ $2 == --server ]]; then
-  mkdir -p -- "$1"
-else
-  mkdir -p -- "$2"
+target_root="${CARGO_TARGET_DIR:-$root/target}"
+prebuilt="${MCPFS_FUSEFS_BIN:-}"
+if [[ -z "$prebuilt" ]]; then
+  for candidate in "$target_root/release/mcpfs-fusefs" "$target_root/debug/mcpfs-fusefs"; do
+    if [[ -x "$candidate" ]]; then
+      prebuilt="$candidate"
+      break
+    fi
+  done
 fi
-exec cargo run --manifest-path "$root/Cargo.toml" --locked -p mcpfs-fusefs -- mount "$@"
+if [[ -n "$prebuilt" && -x "$prebuilt" ]]; then
+  exec "$prebuilt" mount "$@"
+fi
+cargo_flags=(--manifest-path "$root/Cargo.toml" --locked)
+if [[ "${MCPFS_ALLOW_CARGO_ONLINE:-0}" != "1" ]]; then
+  export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
+  cargo_flags+=(--offline)
+fi
+exec cargo run "${cargo_flags[@]}" -p mcpfs-fusefs -- mount "$@"

@@ -1,1 +1,25 @@
 Copyright 2026, OpenAI
+
+Modifications Copyright 2026, TextPCB, Inc.
+Licensed under the Apache License, Version 2.0.
+
+Summary of modifications in halthinks/mcpfsX:
+- Added configurable tool-call timeout (--call-timeout-ms / MCPFS_CALL_TIMEOUT_MS,
+  default 1800000 ms), resource-read timeout (--read-timeout-ms /
+  MCPFS_READ_TIMEOUT_MS, default 30000 ms), subscription watch window
+  (--max-watched / MCPFS_MAX_WATCHED), and fail-closed loopback/stdio offline
+  confinement (--offline / MCPFS_OFFLINE) via MountConfig across mcpfs-vfs,
+  mcpfs-fusefs, and mcpfs-virtiofs.
+- Preserved MCP tool annotations.readOnlyHint as user.mcp.read_only extended
+  attributes and skipped post-invocation resource cache eviction for read-only
+  tools while enforcing an InvalidateAfterTool drop guard for mutating or
+  unannotated tools.
+- Added PendingRead drop guard cleanup for cancelled in-flight cache reads and
+  preserved observed resource MIME metadata across unchanged-digest refreshes.
+- Hardened JSON Schema CLI help and option inference for RFC 3986
+  percent-encoded $ref JSON Pointers, root/clause $ref traversal, allOf type
+  intersection narrowing, empty-object schema constraints, and combined
+  default-empty + TOOL_OPTIONS synopses.
+- Enforced offline Cargo resolution by default in examples/build.sh and
+  scripts/mount (with prebuilt binary fast-path) and added
+  scripts/verify_offline_vendor.py for SHA-256 .cargo-checksum.json verification.

@@ -25,7 +25,10 @@ use crate::cache::{Cache, FetchTime};
 use crate::tree::{Kind, MIME, Node, Tree};
 
 pub use search::run as search_script;
-pub use session::{Server, Sessions, parse_mount};
+pub use session::{
+    DEFAULT_CALL_TIMEOUT, DEFAULT_MAX_WATCHED, DEFAULT_READ_TIMEOUT, MountConfig, Server,
+    Sessions, is_loopback_or_local_uri, parse_mount, parse_mount_with_config,
+};
 pub use tool::input as tool_input;
 
 pub const ROOT: u64 = tree::ROOT;
@@ -55,7 +58,7 @@ impl FileKind {
     fn of(node: &Node) -> Self {
         match node.entry.kind {
             Kind::Directory => Self::Directory,
-            _ => Self::File,
+            _ => FileKind::File,
         }
     }
 }
@@ -160,6 +163,9 @@ impl Handles {
                     resource.fetched.timestamp
                 };
             }
+            if unchanged && resource.mime.is_none() {
+                resource.mime = previous.mime.clone();
+            }
             resource.modified = if unchanged {
                 previous.modified
             } else {
@@ -185,6 +191,19 @@ impl Handles {
     }
 }
 
+struct InvalidateAfterTool<'a> {
+    cache: &'a Cache,
+    active: bool,
+}
+
+impl Drop for InvalidateAfterTool<'_> {
+    fn drop(&mut self) {
+        if self.active {
+            self.cache.clear();
+        }
+    }
+}
+
 struct Backend {
     client: mcp::Client,
     cache: Cache,
@@ -196,6 +215,8 @@ pub struct Vfs {
     backends: Vec<Backend>,
     handles: Mutex<Handles>,
     open_budget: Option<OpenBudget>,
+    call_timeout: Duration,
+    read_timeout: Duration,
     next: AtomicU64,
     mounted: SystemTime,
 }
@@ -206,6 +227,16 @@ impl Vfs {
         servers: Vec<Server>,
         helper: &Path,
         limits: Option<OpenLimits>,
+    ) -> anyhow::Result<(Arc<Self>, Sessions)> {
+        Self::connect_with_config(servers, helper, limits, MountConfig::default()).await
+    }
+
+    /// Discover the namespace using explicit timeout and subscription watch configuration.
+    pub async fn connect_with_config(
+        servers: Vec<Server>,
+        helper: &Path,
+        limits: Option<OpenLimits>,
+        config: MountConfig,
     ) -> anyhow::Result<(Arc<Self>, Sessions)> {
         let open_budget = if let Some(limits) = limits {
             anyhow::ensure!(
@@ -220,7 +251,7 @@ impl Vfs {
         } else {
             None
         };
-        let (tree, sessions) = session::start_servers(servers, helper).await?;
+        let (tree, sessions) = session::start_servers_with_config(servers, helper, config).await?;
         let backends = sessions
             .0
             .iter()
@@ -234,6 +265,8 @@ impl Vfs {
             backends,
             handles: Mutex::default(),
             open_budget,
+            call_timeout: config.call_timeout,
+            read_timeout: config.read_timeout,
             next: AtomicU64::new(1),
             mounted: SystemTime::now(),
         };
@@ -342,7 +375,7 @@ impl Vfs {
                 let backend = &self.backends[node.server];
                 let data = backend
                     .cache
-                    .read(&backend.client, resource)
+                    .read_with_timeout(&backend.client, resource, self.read_timeout)
                     .await
                     .map_err(|e| {
                         eprintln!("mcpfs: resources/read: {e:#}");
@@ -495,9 +528,14 @@ impl Vfs {
             return Err(FsError::NotTool);
         };
         let backend = &self.backends[node.server];
-        let result = mcp::call(&backend.client, &tool.name, arguments).await;
-        // A failed tool call may also have changed remote state.
-        backend.cache.clear();
+        // A failed or cancelled mutating tool call may have changed remote state;
+        // read-only tools (annotations.readOnlyHint == true) keep cached resources warm.
+        let _invalidate = InvalidateAfterTool {
+            cache: &backend.cache,
+            active: !tool.read_only,
+        };
+        let result =
+            mcp::call_with_timeout(&backend.client, &tool.name, arguments, self.call_timeout).await;
         Ok(result.unwrap_or_else(|error| ToolOutput {
             bytes: serde_json::to_vec(&json!({"error": {"message": error.to_string()}})).unwrap(),
             status: ToolStatus::Error,
@@ -507,9 +545,11 @@ impl Vfs {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::time::{Instant, UNIX_EPOCH};
 
     use super::*;
+    use crate::tree::Resource;
 
     #[test]
     fn older_fetch_cannot_rollback_resource_attributes() {
@@ -535,5 +575,150 @@ mod tests {
         assert!(detached < latest);
         assert_eq!(handles.observed[&ino].modified, latest);
         assert_eq!(handles.observed[&ino].size, 2);
+    }
+
+    #[test]
+    fn unchanged_refresh_without_mime_retains_observed_mime_and_budget() {
+        let started = Instant::now();
+        let mut handles = Handles::default();
+        let ino = ROOT + 1;
+        let mime = String::from("application/json");
+        let cap = mime.capacity();
+        handles.observe(
+            ino,
+            ObservedResource {
+                size: 16,
+                mime: Some(mime),
+                digest: [7; 32],
+                fetched: FetchTime {
+                    started,
+                    timestamp: UNIX_EPOCH + Duration::from_secs(1),
+                },
+                modified: UNIX_EPOCH,
+            },
+            true,
+        );
+        assert_eq!(handles.observed_mime_bytes, cap);
+        handles.observe(
+            ino,
+            ObservedResource {
+                size: 16,
+                mime: None,
+                digest: [7; 32],
+                fetched: FetchTime {
+                    started: started + Duration::from_secs(2),
+                    timestamp: UNIX_EPOCH + Duration::from_secs(3),
+                },
+                modified: UNIX_EPOCH,
+            },
+            true,
+        );
+        assert_eq!(
+            handles.observed[&ino].mime.as_deref(),
+            Some("application/json")
+        );
+        assert_eq!(handles.observed_mime_bytes, cap);
+
+        // When digest changes and no MIME is supplied, the stale MIME is cleared.
+        handles.observe(
+            ino,
+            ObservedResource {
+                size: 20,
+                mime: None,
+                digest: [8; 32],
+                fetched: FetchTime {
+                    started: started + Duration::from_secs(4),
+                    timestamp: UNIX_EPOCH + Duration::from_secs(5),
+                },
+                modified: UNIX_EPOCH,
+            },
+            true,
+        );
+        assert!(handles.observed[&ino].mime.is_none());
+        assert_eq!(handles.observed_mime_bytes, 0);
+    }
+
+    #[test]
+    fn invalidate_after_tool_drop_guard_respects_read_only_flag() {
+        let cache = Cache::default();
+        let res = Resource {
+            uri: "test://cache/item".into(),
+            digest: None,
+            expected_size: None,
+        };
+        cache.insert_for_test(res.clone(), b"warm");
+        {
+            let _guard = InvalidateAfterTool {
+                cache: &cache,
+                active: false,
+            };
+        }
+        assert!(cache.has_cached_for_test(&res));
+        {
+            let _guard = InvalidateAfterTool {
+                cache: &cache,
+                active: true,
+            };
+        }
+        assert!(!cache.has_cached_for_test(&res));
+    }
+
+    #[tokio::test]
+    async fn read_only_tool_preserves_resource_cache_while_mutating_tool_evicts() {
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/mcp_server.py");
+        let args = [
+            OsString::from("stdio://"),
+            OsString::from("/mnt"),
+            OsString::from("--"),
+            OsString::from("python3"),
+            fixture.into_os_string(),
+        ];
+        let (_, servers, config) = parse_mount_with_config(&args).unwrap();
+        let (vfs, sessions) = Vfs::connect_with_config(servers, Path::new("/bin/mcpfs"), None, config)
+            .await
+            .unwrap();
+
+        let lookup_path = |parts: &[&str]| {
+            parts.iter().fold(ROOT, |ino, name| {
+                vfs.lookup(ino, OsStr::new(name)).unwrap().ino
+            })
+        };
+        let shared_ino = lookup_path(&["resources", "cache", "fixture", "shared"]);
+        let read_once = |ino: u64| {
+            let vfs = vfs.clone();
+            async move {
+                let opened = vfs.open(ino).await.unwrap();
+                let bytes = vfs.read(ino, opened.fh, 0, 64).unwrap().as_ref().to_vec();
+                assert!(vfs.release(ino, opened.fh));
+                bytes
+            }
+        };
+        assert_eq!(read_once(shared_ino).await, b"1");
+        assert_eq!(read_once(shared_ino).await, b"1");
+
+        // `lookup` advertises annotations.readOnlyHint == true in tests/mcp_server.py.
+        let lookup_ino = lookup_path(&["tools", "lookup"]);
+        assert_eq!(
+            vfs.getxattr(lookup_ino, OsStr::new("user.mcp.read_only"))
+                .unwrap()
+                .as_ref(),
+            b"true"
+        );
+        let lookup_fh = vfs.open(lookup_ino).await.unwrap().fh;
+        let out = vfs.invoke(lookup_ino, lookup_fh, Map::new()).await.unwrap();
+        assert_eq!(out.status, ToolStatus::Json);
+        assert!(vfs.release(lookup_ino, lookup_fh));
+        // Cached resource must remain warm ("1", not re-fetched to "2")!
+        assert_eq!(read_once(shared_ino).await, b"1");
+
+        // `do_stuff` has no readOnlyHint, so invoking it must evict the cache ("2").
+        let mutate_ino = lookup_path(&["tools", "do_stuff"]);
+        let mutate_fh = vfs.open(mutate_ino).await.unwrap().fh;
+        let out = vfs.invoke(mutate_ino, mutate_fh, Map::new()).await.unwrap();
+        assert_eq!(out.status, ToolStatus::Json);
+        assert!(vfs.release(mutate_ino, mutate_fh));
+        assert_eq!(read_once(shared_ino).await, b"2");
+
+        sessions.shutdown().await.unwrap();
     }
 }

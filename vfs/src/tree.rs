@@ -15,6 +15,7 @@ pub(crate) const URI: &str = "user.mcp.uri";
 pub(crate) const NAME: &str = "user.mcp.name";
 pub(crate) const DESCRIPTION: &str = "user.mcp.description";
 pub(crate) const FRONTMATTER: &str = "user.mcp.frontmatter";
+pub(crate) const READ_ONLY: &str = "user.mcp.read_only";
 pub(crate) const NAMESPACES: [&str; 3] = ["tools", "resources", "skills"];
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -28,6 +29,7 @@ pub(crate) struct Resource {
 pub(crate) struct Tool {
     pub(crate) name: String,
     pub(crate) script: Arc<[u8]>,
+    pub(crate) read_only: bool,
 }
 
 /// One advertised file or directory, with its original MCP identity.
@@ -232,10 +234,22 @@ impl Paths {
         if let Some(text) = desc["description"].as_str() {
             attrs.insert(DESCRIPTION, text.as_bytes().to_vec());
         }
+        let read_only_hint = desc["annotations"]["readOnlyHint"].as_bool();
+        if let Some(flag) = read_only_hint {
+            attrs.insert(
+                READ_ONLY,
+                if flag {
+                    b"true".to_vec()
+                } else {
+                    b"false".to_vec()
+                },
+            );
+        }
         Ok(Entry {
             kind: Kind::Tool(Tool {
                 name: name.into(),
                 script: crate::tool::script(executable, name, desc).into(),
+                read_only: read_only_hint == Some(true),
             }),
             attrs,
             size: 0,
@@ -851,5 +865,51 @@ mod tests {
         assert_eq!(tree.node(alpha).unwrap().nlink, 4);
         assert_eq!(tree.node(other).unwrap().nlink, 4);
         assert!(tree.node(lookup("search")).is_some());
+    }
+
+    #[test]
+    fn tool_entry_records_read_only_hint_annotation() {
+        let paths = Paths::default();
+        let helper = Path::new("mcpfs");
+        let ro_entry = paths
+            .tool_entry(
+                "drc_check",
+                &json!({
+                    "inputSchema": {"type": "object"},
+                    "annotations": {"readOnlyHint": true}
+                }),
+                helper,
+            )
+            .unwrap();
+        let Kind::Tool(ro_tool) = &ro_entry.kind else {
+            unreachable!()
+        };
+        assert!(ro_tool.read_only);
+        assert_eq!(ro_entry.attrs[READ_ONLY], b"true");
+
+        let rw_entry = paths
+            .tool_entry(
+                "route_board",
+                &json!({
+                    "inputSchema": {"type": "object"},
+                    "annotations": {"readOnlyHint": false}
+                }),
+                helper,
+            )
+            .unwrap();
+        let Kind::Tool(rw_tool) = &rw_entry.kind else {
+            unreachable!()
+        };
+        assert!(!rw_tool.read_only);
+        assert_eq!(rw_entry.attrs[READ_ONLY], b"false");
+
+        let unannotated = paths
+            .tool_entry("legacy", &json!({"inputSchema": {"type": "object"}}), helper)
+            .unwrap();
+        let Kind::Tool(unannotated_tool) = &unannotated.kind else {
+            unreachable!()
+        };
+        assert!(!unannotated_tool.read_only);
+        assert!(!unannotated.attrs.contains_key(READ_ONLY));
     }
 }
