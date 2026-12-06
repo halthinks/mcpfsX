@@ -14,6 +14,7 @@ const LEGACY_TOKEN_ENV: &str = "MCPFS_BEARER_TOKEN";
 const CALL_TIMEOUT_ENV: &str = "MCPFS_CALL_TIMEOUT_MS";
 const READ_TIMEOUT_ENV: &str = "MCPFS_READ_TIMEOUT_MS";
 const MAX_WATCHED_ENV: &str = "MCPFS_MAX_WATCHED";
+const OFFLINE_ENV: &str = "MCPFS_OFFLINE";
 
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_millis(1_800_000);
 pub const DEFAULT_READ_TIMEOUT: Duration = Duration::from_millis(30_000);
@@ -24,6 +25,7 @@ pub struct MountConfig {
     pub call_timeout: Duration,
     pub read_timeout: Duration,
     pub max_watched: usize,
+    pub offline: bool,
 }
 
 impl Default for MountConfig {
@@ -32,6 +34,7 @@ impl Default for MountConfig {
             call_timeout: DEFAULT_CALL_TIMEOUT,
             read_timeout: DEFAULT_READ_TIMEOUT,
             max_watched: DEFAULT_MAX_WATCHED,
+            offline: false,
         }
     }
 }
@@ -70,8 +73,81 @@ impl MountConfig {
         if let Some(raw) = lookup(MAX_WATCHED_ENV).filter(|s| !s.is_empty()) {
             config.max_watched = parse_positive_usize(&raw, MAX_WATCHED_ENV)?;
         }
+        if let Some(raw) = lookup(OFFLINE_ENV).filter(|s| !s.is_empty()) {
+            config.offline = parse_bool_flag(&raw, OFFLINE_ENV)?;
+        }
         Ok(config)
     }
+}
+
+fn parse_bool_flag(raw: &str, label: &str) -> Result<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => bail!("{label} expects true/false or 1/0"),
+    }
+}
+
+/// Return true only for local `stdio://` transports or loopback HTTP/HTTPS endpoints.
+pub fn is_loopback_or_local_uri(uri: &str) -> bool {
+    if uri == "stdio://" {
+        return true;
+    }
+    let rest = match uri
+        .strip_prefix("http://")
+        .or_else(|| uri.strip_prefix("https://"))
+    {
+        Some(rest) => rest,
+        None => return false,
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+        let Some((ipv6, after)) = bracketed.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return false;
+            };
+            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+                return false;
+            }
+        }
+        if let Ok(addr) = ipv6.parse::<std::net::Ipv6Addr>() {
+            return addr.is_loopback();
+        }
+        return false;
+    } else if let Some((host, port)) = authority.rsplit_once(':') {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || host.contains(':') {
+            return false;
+        }
+        host
+    } else {
+        authority
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host.parse::<std::net::Ipv4Addr>()
+        .is_ok_and(|addr| addr.is_loopback())
+}
+
+fn validate_offline_servers(servers: &[Server], offline: bool) -> Result<()> {
+    if !offline {
+        return Ok(());
+    }
+    for server in servers {
+        ensure!(
+            is_loopback_or_local_uri(&server.uri),
+            "offline mode rejects non-loopback MCP server URI {}",
+            server.uri
+        );
+    }
+    Ok(())
 }
 
 fn consume_mount_flag<'a>(
@@ -97,8 +173,16 @@ fn consume_mount_flag<'a>(
                 config.max_watched = parse_positive_usize(inline, "--max-watched")?;
                 return Ok(Some(&args[1..]));
             }
+            "--offline" => {
+                config.offline = parse_bool_flag(inline, "--offline")?;
+                return Ok(Some(&args[1..]));
+            }
             _ => return Ok(None),
         }
+    }
+    if first == "--offline" {
+        config.offline = true;
+        return Ok(Some(&args[1..]));
     }
     match first {
         "--call-timeout-ms" | "--read-timeout-ms" | "--max-watched" => {
@@ -254,6 +338,7 @@ fn parse_mount_with_lookup<'a>(
             ensure!(names.insert(name), "duplicate server name {name}");
             servers.push(Server::parse(Some(name.into()), uri, options)?);
         }
+        validate_offline_servers(&servers, config.offline)?;
         return Ok((Path::new(first), servers, config));
     }
     let [uri, mount, options @ ..] = args else {
@@ -273,11 +358,9 @@ fn parse_mount_with_lookup<'a>(
             cursor = &cursor[1..];
         }
     }
-    Ok((
-        Path::new(mount),
-        vec![Server::parse(None, uri, &filtered)?],
-        config,
-    ))
+    let servers = vec![Server::parse(None, uri, &filtered)?];
+    validate_offline_servers(&servers, config.offline)?;
+    Ok((Path::new(mount), servers, config))
 }
 
 struct StartupFailure {
@@ -371,6 +454,7 @@ pub(crate) async fn start_servers_with_config(
         servers.len() == 1 || servers.iter().all(|server| server.name.is_some()),
         "multiple MCP servers require names"
     );
+    validate_offline_servers(&servers, config.offline)?;
     let paths = tree::Paths::for_mount(servers.len(), servers[0].name.is_some())?;
     let helper: Arc<Path> = Arc::from(helper);
     let tokens: Vec<_> = servers
@@ -646,5 +730,47 @@ mod tests {
             let mapped = invalid.map(OsString::from);
             assert!(parse_mount_with_lookup(&mapped, |_| None).is_err());
         }
+    }
+
+    #[test]
+    fn offline_mode_allows_stdio_and_loopback_and_rejects_external_hosts() {
+        assert!(is_loopback_or_local_uri("stdio://"));
+        assert!(is_loopback_or_local_uri("http://127.0.0.1:8080/mcp"));
+        assert!(is_loopback_or_local_uri("http://127.0.0.42/mcp"));
+        assert!(is_loopback_or_local_uri("https://localhost:8443/mcp"));
+        assert!(is_loopback_or_local_uri("http://[::1]:9000/mcp"));
+
+        assert!(!is_loopback_or_local_uri("https://example.com/mcp"));
+        assert!(!is_loopback_or_local_uri("http://0.0.0.0:8080/mcp"));
+        assert!(!is_loopback_or_local_uri("http://192.168.1.10:8080/mcp"));
+        assert!(!is_loopback_or_local_uri("http://localhost@evil.example/mcp"));
+
+        let loopback_args = [
+            "--offline",
+            "/mount",
+            "--server",
+            "local_http",
+            "http://127.0.0.1:18080/mcp",
+            "--server",
+            "local_stdio",
+            "stdio://",
+            "--command",
+            "python3",
+            "server.py",
+        ]
+        .map(OsString::from);
+        let (_, _, cfg) = parse_mount_with_lookup(&loopback_args, |_| None).unwrap();
+        assert!(cfg.offline);
+
+        let remote_args = ["--offline", "https://example.com/mcp", "/mount"].map(OsString::from);
+        assert!(parse_mount_with_lookup(&remote_args, |_| None).is_err());
+
+        let env_remote = ["https://example.com/mcp", "/mount"].map(OsString::from);
+        assert!(
+            parse_mount_with_lookup(&env_remote, |k| {
+                (k == "MCPFS_OFFLINE").then(|| "1".into())
+            })
+            .is_err()
+        );
     }
 }

@@ -20,8 +20,8 @@ use tokio::sync::oneshot;
 use vhost::vhost_user::Listener;
 
 const USAGE: &str = "Usage:
-  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--call-timeout-ms MS] [--read-timeout-ms MS] [--max-watched N] URL SOCKET [options]
-  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--call-timeout-ms MS] [--read-timeout-ms MS] [--max-watched N] SOCKET --server NAME URL [options] ...
+  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--call-timeout-ms MS] [--read-timeout-ms MS] [--max-watched N] [--offline] URL SOCKET [options]
+  mcpfs-virtiofs --guest-helper PATH [--uid UID] [--gid GID] [--call-timeout-ms MS] [--read-timeout-ms MS] [--max-watched N] [--offline] SOCKET --server NAME URL [options] ...
 
 Use the existing mcpfs mount options with a Unix socket path in place of the
 mountpoint. PATH is the absolute path to the mcpfs helper inside the guest.
@@ -145,7 +145,9 @@ fn split_daemon_ids(args: &[OsString], mut uid: u32, mut gid: u32) -> Result<(u3
             }
             [inline, rest @ ..]
                 if inline.to_str().is_some_and(|s| {
-                    s.starts_with("--call-timeout-ms=")
+                    s == "--offline"
+                        || s.starts_with("--offline=")
+                        || s.starts_with("--call-timeout-ms=")
                         || s.starts_with("--read-timeout-ms=")
                         || s.starts_with("--max-watched=")
                 }) =>
@@ -270,5 +272,22 @@ mod tests {
         assert_eq!(cfg.call_timeout.as_millis(), 1_800_000);
         assert_eq!(cfg.read_timeout.as_millis(), 30_000);
         assert_eq!(cfg.max_watched, 64);
+
+        let offline_args = [
+            "--offline",
+            "--uid",
+            "1000",
+            "/tmp/mcpfs.sock",
+            "--server",
+            "textpcb",
+            "stdio://",
+            "--command",
+            "python3",
+            "server.py",
+        ]
+        .map(OsString::from);
+        let (_, _, offline_forwarded) = split_daemon_ids(&offline_args, 0, 0).unwrap();
+        let (_, _, offline_cfg) = parse_mount_with_config(&offline_forwarded).unwrap();
+        assert!(offline_cfg.offline);
     }
 }

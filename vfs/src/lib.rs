@@ -27,7 +27,7 @@ use crate::tree::{Kind, MIME, Node, Tree};
 pub use search::run as search_script;
 pub use session::{
     DEFAULT_CALL_TIMEOUT, DEFAULT_MAX_WATCHED, DEFAULT_READ_TIMEOUT, MountConfig, Server,
-    Sessions, parse_mount, parse_mount_with_config,
+    Sessions, is_loopback_or_local_uri, parse_mount, parse_mount_with_config,
 };
 pub use tool::input as tool_input;
 
@@ -58,7 +58,7 @@ impl FileKind {
     fn of(node: &Node) -> Self {
         match node.entry.kind {
             Kind::Directory => Self::Directory,
-            _ => Self::File,
+            _ => FileKind::File,
         }
     }
 }
