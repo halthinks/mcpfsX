@@ -118,7 +118,8 @@ pub fn is_loopback_or_local_uri(uri: &str) -> bool {
             }
         }
         if let Ok(addr) = ipv6.parse::<std::net::Ipv6Addr>() {
-            return addr.is_loopback();
+            return addr.is_loopback()
+                || addr.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback());
         }
         return false;
     } else if let Some((host, port)) = authority.rsplit_once(':') {
@@ -129,7 +130,8 @@ pub fn is_loopback_or_local_uri(uri: &str) -> bool {
     } else {
         authority
     };
-    if host.eq_ignore_ascii_case("localhost") {
+    let normalized_host = host.strip_suffix('.').unwrap_or(host);
+    if normalized_host.eq_ignore_ascii_case("localhost") {
         return true;
     }
     host.parse::<std::net::Ipv4Addr>()
@@ -742,8 +744,13 @@ mod tests {
         assert!(is_loopback_or_local_uri("http://127.0.0.42/mcp"));
         assert!(is_loopback_or_local_uri("https://localhost:8443/mcp"));
         assert!(is_loopback_or_local_uri("http://[::1]:9000/mcp"));
+        assert!(is_loopback_or_local_uri("http://[::ffff:127.0.0.1]:9000/mcp"));
+        assert!(is_loopback_or_local_uri("http://localhost.:8080/mcp"));
 
         assert!(!is_loopback_or_local_uri("https://example.com/mcp"));
+        assert!(!is_loopback_or_local_uri("http://[::ffff:192.168.1.10]:9000/mcp"));
+        assert!(!is_loopback_or_local_uri("http://localhost..:8080/mcp"));
+        assert!(!is_loopback_or_local_uri("http://127.0.0.1.:8080/mcp"));
         assert!(!is_loopback_or_local_uri("http://0.0.0.0:8080/mcp"));
         assert!(!is_loopback_or_local_uri("http://192.168.1.10:8080/mcp"));
         assert!(!is_loopback_or_local_uri("http://localhost@evil.example/mcp"));

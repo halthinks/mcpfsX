@@ -16,8 +16,15 @@ In a named mount, --command consumes arguments up to the next --server.";
 
 fn mount(args: &[OsString]) -> Result<bool> {
     let (mountpoint, servers, config) = parse_mount_with_config(args)?;
+    let mp_meta = std::fs::symlink_metadata(mountpoint)
+        .with_context(|| format!("inspecting mountpoint {}", mountpoint.display()))?;
     ensure!(
-        mountpoint.is_dir(),
+        !mp_meta.file_type().is_symlink(),
+        "mountpoint must not be a symlink: {}",
+        mountpoint.display()
+    );
+    ensure!(
+        mp_meta.is_dir(),
         "mountpoint must be an existing directory"
     );
     let rt = Runtime::new()?;

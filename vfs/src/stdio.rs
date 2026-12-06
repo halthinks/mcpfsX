@@ -74,10 +74,12 @@ impl Transport<RoleClient> for StdioTransport {
     }
 
     async fn close(&mut self) -> io::Result<()> {
-        self.transport.close().await?;
-        match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
-            Ok(status) => status.map(|_| ()),
-            Err(_) => self.child.kill().await,
-        }
+        let close_result = self.transport.close().await;
+        let wait_result =
+            match tokio::time::timeout(Duration::from_secs(3), self.child.wait()).await {
+                Ok(status) => status.map(|_| ()),
+                Err(_) => self.child.kill().await,
+            };
+        close_result.and(wait_result)
     }
 }
