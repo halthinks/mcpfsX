@@ -156,3 +156,46 @@ fn entry_and_byte_limits_evict_least_recently_used_payloads() {
     assert!(state.cached(&resource(0), now + TTL).is_none());
     assert_eq!(state.ready_bytes, 0);
 }
+
+#[tokio::test]
+async fn cancelled_inflight_read_removes_unshared_pending_slot() {
+    let cache = Cache::default();
+    let item = resource(42);
+    let (start, started) = oneshot::channel();
+    let inflight = {
+        let cache = cache.clone();
+        let item = item.clone();
+        tokio::spawn(async move {
+            cache
+                .get(&item, async move {
+                    let _ = start.send(());
+                    std::future::pending::<Result<Data>>().await
+                })
+                .await
+        })
+    };
+    started.await.unwrap();
+    assert_eq!(cache.state.lock().unwrap().pending.len(), 1);
+    inflight.abort();
+    let _ = inflight.await;
+    assert!(cache.state.lock().unwrap().pending.is_empty());
+
+    let fresh = cache
+        .get(&item, async { Ok(data(b"recovered")) })
+        .await
+        .unwrap();
+    assert_eq!(&*fresh.bytes, b"recovered");
+}
+
+#[test]
+fn configured_watch_window_retains_extended_uri_set() {
+    let cache = Cache::with_max_watched(64);
+    let mut interests = cache.track_reads();
+    for n in 0..70 {
+        cache.record_read(&resource(n).uri, &data(b"cached"));
+    }
+    let recent = interests.borrow_and_update();
+    assert_eq!(recent.len(), 64);
+    assert_eq!(recent.front().unwrap().as_ref(), resource(6).uri);
+    assert_eq!(recent.back().unwrap().as_ref(), resource(69).uri);
+}

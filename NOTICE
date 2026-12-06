@@ -1,1 +1,21 @@
 Copyright 2026, OpenAI
+
+Modifications Copyright 2026, TextPCB, Inc.
+Licensed under the Apache License, Version 2.0.
+
+Summary of modifications in halthinks/mcpfsX:
+- Added configurable tool-call timeout (--call-timeout-ms / MCPFS_CALL_TIMEOUT_MS,
+  default 1800000 ms), resource-read timeout (--read-timeout-ms /
+  MCPFS_READ_TIMEOUT_MS, default 30000 ms), and subscription watch window
+  (--max-watched / MCPFS_MAX_WATCHED) via MountConfig across mcpfs-vfs,
+  mcpfs-fusefs, and mcpfs-virtiofs.
+- Preserved MCP tool annotations.readOnlyHint as user.mcp.read_only extended
+  attributes and skipped post-invocation resource cache eviction for read-only
+  tools while enforcing an InvalidateAfterTool drop guard for mutating or
+  unannotated tools.
+- Added PendingRead drop guard cleanup for cancelled in-flight cache reads and
+  preserved observed resource MIME metadata across unchanged-digest refreshes.
+- Hardened JSON Schema CLI help and option inference for RFC 3986
+  percent-encoded $ref JSON Pointers, root/clause $ref traversal, allOf type
+  intersection narrowing, empty-object schema constraints, and combined
+  default-empty + TOOL_OPTIONS synopses.
