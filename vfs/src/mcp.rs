@@ -297,6 +297,7 @@ pub(crate) async fn connect(
     .await
 }
 
+#[allow(dead_code)]
 pub(crate) async fn connect_with_max_watched(
     uri: &str,
     command: &[OsString],
@@ -304,7 +305,20 @@ pub(crate) async fn connect_with_max_watched(
     token_envs: &[String],
     max_watched: usize,
 ) -> Result<Session> {
+    connect_with_config(uri, command, bearer_token, token_envs, max_watched, false, TIMEOUT).await
+}
+
+pub(crate) async fn connect_with_config(
+    uri: &str,
+    command: &[OsString],
+    bearer_token: Option<&str>,
+    token_envs: &[String],
+    max_watched: usize,
+    offline: bool,
+    handshake_timeout: Duration,
+) -> Result<Session> {
     let cache = Cache::with_max_watched(max_watched);
+    let deadline = handshake_timeout.max(TIMEOUT);
     let mode = ClientLifecycleMode::Auto {
         preferred_versions: vec![ProtocolVersion::V_2026_07_28],
         legacy_version: Some(ProtocolVersion::V_2025_11_25),
@@ -321,10 +335,33 @@ pub(crate) async fn connect_with_max_watched(
         for name in token_envs {
             cmd.env_remove(name);
         }
+        if offline {
+            for proxy_var in [
+                "HTTP_PROXY",
+                "HTTPS_PROXY",
+                "ALL_PROXY",
+                "FTP_PROXY",
+                "http_proxy",
+                "https_proxy",
+                "all_proxy",
+                "ftp_proxy",
+            ] {
+                cmd.env_remove(proxy_var);
+            }
+            cmd.env("NO_PROXY", "*")
+                .env("CARGO_NET_OFFLINE", "true")
+                .env("MCPFS_OFFLINE", "1");
+        }
         let transport = StdioTransport::spawn(cmd)?;
-        return Ok(timeout(TIMEOUT, cache.serve_with_lifecycle(transport, mode)).await??);
+        return Ok(timeout(deadline, cache.serve_with_lifecycle(transport, mode)).await??);
     }
     ensure!(command.is_empty(), "-- PROGRAM is only valid for stdio://");
+    if offline {
+        ensure!(
+            crate::session::is_loopback_or_local_uri(uri),
+            "offline mode rejects non-loopback MCP server URI {uri}"
+        );
+    }
     let endpoint = url::Url::parse(uri).context("invalid server URI")?;
     ensure!(
         matches!(endpoint.scheme(), "http" | "https"),
@@ -336,9 +373,11 @@ pub(crate) async fn connect_with_max_watched(
     }
     // A lost response must never cause this client to replay a side-effecting tool call.
     config.reinit_on_expired_session = false;
-    let transport =
-        StreamableHttpClientTransport::with_client(crate::http::BoundedHttpClient::new()?, config);
-    Ok(timeout(TIMEOUT, cache.serve_with_lifecycle(transport, mode)).await??)
+    let transport = StreamableHttpClientTransport::with_client(
+        crate::http::BoundedHttpClient::new_with_offline(offline)?,
+        config,
+    );
+    Ok(timeout(deadline, cache.serve_with_lifecycle(transport, mode)).await??)
 }
 
 async fn list(

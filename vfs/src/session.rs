@@ -113,7 +113,7 @@ pub fn is_loopback_or_local_uri(uri: &str) -> bool {
             let Some(port) = after.strip_prefix(':') else {
                 return false;
             };
-            if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            if !port.parse::<u16>().is_ok_and(|p| p >= 1) {
                 return false;
             }
         }
@@ -122,7 +122,7 @@ pub fn is_loopback_or_local_uri(uri: &str) -> bool {
         }
         return false;
     } else if let Some((host, port)) = authority.rsplit_once(':') {
-        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) || host.contains(':') {
+        if host.contains(':') || !port.parse::<u16>().is_ok_and(|p| p >= 1) {
             return false;
         }
         host
@@ -375,15 +375,18 @@ async fn start_server(
     mut cancelled: watch::Receiver<()>,
     helper: &Path,
     paths: tree::Paths,
-    max_watched: usize,
+    config: MountConfig,
 ) -> Result<(Option<String>, tree::Tree, mcp::Session), StartupFailure> {
     let label = server.name.as_deref().unwrap_or("MCP server");
-    let connect = mcp::connect_with_max_watched(
+    let catalog_deadline = config.read_timeout.max(mcp::TIMEOUT);
+    let connect = mcp::connect_with_config(
         &server.uri,
         &server.command,
         token.as_deref(),
         token_envs,
-        max_watched,
+        config.max_watched,
+        config.offline,
+        catalog_deadline,
     );
     let service = tokio::select! {
         biased;
@@ -396,7 +399,7 @@ async fn start_server(
     })?;
     let discover = async {
         tokio::time::timeout(
-            mcp::TIMEOUT,
+            catalog_deadline,
             mcp::catalog(service.peer(), &server.resources, helper, paths),
         )
         .await?
@@ -468,12 +471,12 @@ pub(crate) async fn start_servers_with_config(
         .collect();
     let (cancel, cancelled) = watch::channel(());
     let mut pending = JoinSet::new();
-    let max_watched = config.max_watched;
     for (index, ((server, token), paths)) in servers.into_iter().zip(tokens).zip(paths).enumerate()
     {
         let token_envs = token_envs.clone();
         let cancelled = cancelled.clone();
         let helper = helper.clone();
+        let server_config = config.clone();
         pending.spawn(async move {
             (
                 index,
@@ -484,7 +487,7 @@ pub(crate) async fn start_servers_with_config(
                     cancelled,
                     &helper,
                     paths,
-                    max_watched,
+                    server_config,
                 )
                 .await,
             )
@@ -744,6 +747,9 @@ mod tests {
         assert!(!is_loopback_or_local_uri("http://0.0.0.0:8080/mcp"));
         assert!(!is_loopback_or_local_uri("http://192.168.1.10:8080/mcp"));
         assert!(!is_loopback_or_local_uri("http://localhost@evil.example/mcp"));
+        assert!(!is_loopback_or_local_uri("http://127.0.0.1:0/mcp"));
+        assert!(!is_loopback_or_local_uri("http://127.0.0.1:70000/mcp"));
+        assert!(!is_loopback_or_local_uri("http://[::1]:0/mcp"));
 
         let loopback_args = [
             "--offline",

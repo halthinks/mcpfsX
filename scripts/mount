@@ -1,11 +1,39 @@
 #!/usr/bin/env bash
 set -euo pipefail
 if (( $# < 2 )); then
-  echo 'usage: mount [--offline] SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]' >&2
-  echo '       mount [--offline] MOUNTPOINT --server NAME URI [OPTIONS...] [--server NAME URI ...]' >&2
+  echo 'usage: mount [--offline] [--call-timeout-ms MS] [--read-timeout-ms MS] [--max-watched N] SERVER_URI MOUNTPOINT [--resource URI]... [-- PROGRAM ARG...]' >&2
+  echo '       mount [--offline] [--call-timeout-ms MS] [--read-timeout-ms MS] [--max-watched N] MOUNTPOINT --server NAME URI [OPTIONS...] [--server NAME URI ...]' >&2
   exit 2
 fi
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
+
+# Skip leading mount configuration flags so mkdir -p creates the actual mountpoint.
+pos_args=("$@")
+idx=0
+while (( idx < ${#pos_args[@]} )); do
+  case "${pos_args[$idx]}" in
+    --offline|--offline=*)
+      idx=$((idx + 1))
+      ;;
+    --call-timeout-ms=*|--read-timeout-ms=*|--max-watched=*)
+      idx=$((idx + 1))
+      ;;
+    --call-timeout-ms|--read-timeout-ms|--max-watched)
+      idx=$((idx + 2))
+      ;;
+    *)
+      break
+      ;;
+  esac
+done
+if (( idx + 1 < ${#pos_args[@]} )); then
+  if [[ "${pos_args[$((idx + 1))]}" == "--server" ]]; then
+    mkdir -p -- "${pos_args[$idx]}"
+  else
+    mkdir -p -- "${pos_args[$((idx + 1))]}"
+  fi
+fi
+
 target_root="${CARGO_TARGET_DIR:-$root/target}"
 prebuilt="${MCPFS_FUSEFS_BIN:-}"
 if [[ -z "$prebuilt" ]]; then
