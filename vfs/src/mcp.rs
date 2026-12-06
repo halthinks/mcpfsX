@@ -336,20 +336,19 @@ pub(crate) async fn connect_with_config(
             cmd.env_remove(name);
         }
         if offline {
-            for proxy_var in [
-                "HTTP_PROXY",
-                "HTTPS_PROXY",
-                "ALL_PROXY",
-                "FTP_PROXY",
-                "http_proxy",
-                "https_proxy",
-                "all_proxy",
-                "ftp_proxy",
-            ] {
-                cmd.env_remove(proxy_var);
+            for (var_key, _) in std::env::vars_os() {
+                if let Some(key_str) = var_key.to_str()
+                    && key_str.to_ascii_uppercase().ends_with("_PROXY")
+                {
+                    cmd.env_remove(&var_key);
+                }
             }
             cmd.env("NO_PROXY", "*")
+                .env("no_proxy", "*")
                 .env("CARGO_NET_OFFLINE", "true")
+                .env("CARGO_HTTP_CHECK_REVOKE", "false")
+                .env("RUSTUP_OFFLINE", "1")
+                .env("PIP_NO_INDEX", "1")
                 .env("MCPFS_OFFLINE", "1");
         }
         let transport = StdioTransport::spawn(cmd)?;

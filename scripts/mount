@@ -7,30 +7,43 @@ if (( $# < 2 )); then
 fi
 root=$(cd -- "$(dirname -- "$0")/.." && pwd)
 
-# Skip leading mount configuration flags so mkdir -p creates the actual mountpoint.
 pos_args=("$@")
-idx=0
-while (( idx < ${#pos_args[@]} )); do
-  case "${pos_args[$idx]}" in
-    --offline|--offline=*)
-      idx=$((idx + 1))
-      ;;
-    --call-timeout-ms=*|--read-timeout-ms=*|--max-watched=*)
-      idx=$((idx + 1))
-      ;;
-    --call-timeout-ms|--read-timeout-ms|--max-watched)
-      idx=$((idx + 2))
-      ;;
-    *)
-      break
-      ;;
-  esac
-done
-if (( idx + 1 < ${#pos_args[@]} )); then
-  if [[ "${pos_args[$((idx + 1))]}" == "--server" ]]; then
-    mkdir -p -- "${pos_args[$idx]}"
-  else
-    mkdir -p -- "${pos_args[$((idx + 1))]}"
+skip_mount_flags() {
+  local i=$1
+  local n=${#pos_args[@]}
+  while (( i < n )); do
+    case "${pos_args[$i]}" in
+      --offline|--offline=*|--call-timeout-ms=*|--read-timeout-ms=*|--max-watched=*)
+        i=$((i + 1))
+        ;;
+      --call-timeout-ms|--read-timeout-ms|--max-watched)
+        if (( i + 1 >= n )); then
+          i=$n
+          break
+        fi
+        i=$((i + 2))
+        ;;
+      *)
+        break
+        ;;
+    esac
+  done
+  printf '%s' "$i"
+}
+
+first_idx=$(skip_mount_flags 0)
+if (( first_idx < ${#pos_args[@]} )); then
+  after_idx=$(skip_mount_flags $((first_idx + 1)))
+  mp_target=""
+  if (( after_idx < ${#pos_args[@]} )); then
+    if [[ "${pos_args[$after_idx]}" == "--server" ]]; then
+      mp_target="${pos_args[$first_idx]}"
+    else
+      mp_target="${pos_args[$after_idx]}"
+    fi
+  fi
+  if [[ -n "$mp_target" && "$mp_target" != -* && ! -L "$mp_target" ]]; then
+    mkdir -p -- "$mp_target"
   fi
 fi
 
@@ -50,6 +63,10 @@ fi
 cargo_flags=(--manifest-path "$root/Cargo.toml" --locked)
 if [[ "${MCPFS_ALLOW_CARGO_ONLINE:-0}" != "1" ]]; then
   export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
+  export CARGO_HTTP_CHECK_REVOKE="${CARGO_HTTP_CHECK_REVOKE:-false}"
+  export RUSTUP_OFFLINE="${RUSTUP_OFFLINE:-1}"
+  export NO_PROXY="${NO_PROXY:-*}"
+  export no_proxy="${no_proxy:-*}"
   cargo_flags+=(--offline)
 fi
 exec cargo run "${cargo_flags[@]}" -p mcpfs-fusefs -- mount "$@"

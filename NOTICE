@@ -27,3 +27,6 @@ Summary of modifications in halthinks/mcpfsX:
   proxy variables in offline mode, enforced strict 1..=65535 port bounds in
   is_loopback_or_local_uri, and hardened verify_offline_vendor.py against
   symlink traversal and unlisted crate file injection.
+- Added IPv4-mapped IPv6 loopback and trailing-dot localhost URI support,
+  case-insensitive *_proxy child scrubbing, symlinked mountpoint/socket guards,
+  two-phase mountpoint flag parsing, and duplicate-crate shadowing detection.

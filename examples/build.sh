@@ -21,6 +21,10 @@ build_demo_binary() {
     local cargo_flags=(--manifest-path "$repo_root/Cargo.toml" --locked)
     if [[ "${MCPFS_ALLOW_CARGO_ONLINE:-0}" != "1" ]]; then
         export CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-true}"
+        export CARGO_HTTP_CHECK_REVOKE="${CARGO_HTTP_CHECK_REVOKE:-false}"
+        export RUSTUP_OFFLINE="${RUSTUP_OFFLINE:-1}"
+        export NO_PROXY="${NO_PROXY:-*}"
+        export no_proxy="${no_proxy:-*}"
         cargo_flags+=(--offline)
     fi
     cargo build "${cargo_flags[@]}" -p "$1" --bin "$1" \

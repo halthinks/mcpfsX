@@ -40,6 +40,24 @@ struct Socket {
 
 impl Socket {
     fn bind(path: &Path) -> Result<(Self, Listener)> {
+        if let Ok(existing) = symlink_metadata(path)
+            && existing.file_type().is_symlink()
+        {
+            anyhow::bail!(
+                "vhost-user socket path must not be a symlink: {}",
+                path.display()
+            );
+        }
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            let parent_meta = symlink_metadata(parent).with_context(|| {
+                format!("inspecting vhost-user socket parent {}", parent.display())
+            })?;
+            ensure!(
+                !parent_meta.file_type().is_symlink() && parent_meta.is_dir(),
+                "vhost-user socket parent must be a real directory: {}",
+                parent.display()
+            );
+        }
         // SAFETY: only the main thread exists during bind. The private mode is
         // applied atomically at creation and the original mask is immediately restored.
         let listener = unsafe {
@@ -120,6 +138,21 @@ fn split_daemon_ids(args: &[OsString], mut uid: u32, mut gid: u32) -> Result<(u3
             forwarded.extend_from_slice(cursor);
             break;
         }
+        if let Some(inline) = cursor[0].to_str()
+            && let Some((flag, raw_val)) = inline.split_once('=')
+            && matches!(flag, "--uid" | "--gid")
+        {
+            let parsed: u32 = raw_val
+                .parse()
+                .with_context(|| format!("{flag} requires a numeric ID"))?;
+            if flag == "--uid" {
+                uid = parsed;
+            } else {
+                gid = parsed;
+            }
+            cursor = &cursor[1..];
+            continue;
+        }
         match cursor {
             [flag, value, rest @ ..] if flag == "--uid" || flag == "--gid" => {
                 let parsed: u32 = value
@@ -133,32 +166,24 @@ fn split_daemon_ids(args: &[OsString], mut uid: u32, mut gid: u32) -> Result<(u3
                 }
                 cursor = rest;
             }
+            [flag] if flag == "--uid" || flag == "--gid" => {
+                anyhow::bail!("{} requires a numeric ID", flag.to_string_lossy());
+            }
             [flag, value, rest @ ..]
                 if matches!(
                     flag.to_str(),
-                    Some("--call-timeout-ms" | "--read-timeout-ms" | "--max-watched")
+                    Some("--call-timeout-ms" | "--read-timeout-ms" | "--max-watched" | "--resource")
                 ) =>
             {
                 forwarded.push(flag.clone());
                 forwarded.push(value.clone());
                 cursor = rest;
             }
-            [inline, rest @ ..]
-                if inline.to_str().is_some_and(|s| {
-                    s == "--offline"
-                        || s.starts_with("--offline=")
-                        || s.starts_with("--call-timeout-ms=")
-                        || s.starts_with("--read-timeout-ms=")
-                        || s.starts_with("--max-watched=")
-                }) =>
-            {
-                forwarded.push(inline.clone());
+            [other, rest @ ..] => {
+                forwarded.push(other.clone());
                 cursor = rest;
             }
-            _ => {
-                forwarded.extend_from_slice(cursor);
-                break;
-            }
+            [] => unreachable!(),
         }
     }
     Ok((uid, gid, forwarded))
@@ -289,5 +314,26 @@ mod tests {
         let (_, _, offline_forwarded) = split_daemon_ids(&offline_args, 0, 0).unwrap();
         let (_, _, offline_cfg) = parse_mount_with_config(&offline_forwarded).unwrap();
         assert!(offline_cfg.offline);
+
+        let post_sock_args = [
+            "/tmp/mcpfs.sock",
+            "--uid=1002",
+            "--gid=1003",
+            "--offline",
+            "--server",
+            "textpcb",
+            "stdio://",
+            "--command",
+            "python3",
+            "--uid",
+            "999",
+        ]
+        .map(OsString::from);
+        let (p_uid, p_gid, p_forwarded) = split_daemon_ids(&post_sock_args, 0, 0).unwrap();
+        assert_eq!(p_uid, 1002);
+        assert_eq!(p_gid, 1003);
+        let (p_sock, _, p_cfg) = parse_mount_with_config(&p_forwarded).unwrap();
+        assert_eq!(p_sock, Path::new("/tmp/mcpfs.sock"));
+        assert!(p_cfg.offline);
     }
 }
