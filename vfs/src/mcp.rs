@@ -40,6 +40,7 @@ use crate::{ToolOutput, ToolStatus};
 const SKILLS: &str = "io.modelcontextprotocol/skills";
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
 const WATCH_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(test)]
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_MIME_XATTR_BYTES: usize = 64 * 1024;
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(120);
@@ -279,13 +280,31 @@ async fn watch_legacy(client: Client, cache: Cache, mut reads: ReadInterests) {
 }
 
 /// Connect to a URI or an explicitly supplied local stdio command.
+#[cfg(test)]
 pub(crate) async fn connect(
     uri: &str,
     command: &[OsString],
     bearer_token: Option<&str>,
     token_envs: &[String],
 ) -> Result<Session> {
-    let cache = Cache::default();
+    connect_with_max_watched(
+        uri,
+        command,
+        bearer_token,
+        token_envs,
+        cache::DEFAULT_MAX_WATCHED,
+    )
+    .await
+}
+
+pub(crate) async fn connect_with_max_watched(
+    uri: &str,
+    command: &[OsString],
+    bearer_token: Option<&str>,
+    token_envs: &[String],
+    max_watched: usize,
+) -> Result<Session> {
+    let cache = Cache::with_max_watched(max_watched);
     let mode = ClientLifecycleMode::Auto {
         preferred_versions: vec![ProtocolVersion::V_2026_07_28],
         legacy_version: Some(ProtocolVersion::V_2025_11_25),
@@ -721,15 +740,23 @@ async fn request(
 }
 
 /// Return original bytes for a single resource, or lossless JSON for a multipart reply.
+#[cfg(test)]
 pub(crate) async fn read(client: &Client, resource: &Resource) -> Result<Data> {
+    read_with_timeout(client, resource, REQUEST_TIMEOUT).await
+}
+
+pub(crate) async fn read_with_timeout(
+    client: &Client,
+    resource: &Resource,
+    deadline: Duration,
+) -> Result<Data> {
     let fetched = FetchTime::now();
     // The mount owns the TTL and invalidation. Refilling from the SDK's separate
     // response cache would restart a TTL on bytes fetched before a write.
     let message = ClientRequest::ReadResourceRequest(ReadResourceRequest::new(
         ReadResourceRequestParams::new(resource.uri.as_str()),
     ));
-    let ServerResult::ReadResourceResult(result) =
-        request(client, message, REQUEST_TIMEOUT).await?
+    let ServerResult::ReadResourceResult(result) = request(client, message, deadline).await?
     else {
         bail!("expected a resources/read result")
     };
@@ -792,14 +819,24 @@ fn resource_data(
 }
 
 /// Perform one tool call and serialize the selected payload for the mount.
+#[cfg(test)]
 pub(crate) async fn call(
     client: &Client,
     name: &str,
     args: Map<String, Value>,
 ) -> Result<ToolOutput> {
+    call_with_timeout(client, name, args, REQUEST_TIMEOUT).await
+}
+
+pub(crate) async fn call_with_timeout(
+    client: &Client,
+    name: &str,
+    args: Map<String, Value>,
+    deadline: Duration,
+) -> Result<ToolOutput> {
     let params = CallToolRequestParams::new(name.to_owned()).with_arguments(args);
     let message = ClientRequest::CallToolRequest(CallToolRequest::new(params));
-    let ServerResult::CallToolResult(result) = request(client, message, REQUEST_TIMEOUT).await?
+    let ServerResult::CallToolResult(result) = request(client, message, deadline).await?
     else {
         return Err(ServiceError::UnexpectedResponse.into());
     };
@@ -1213,6 +1250,39 @@ mod tests {
                 }
                 service.cancel().await.unwrap();
             }
+        });
+    }
+
+    #[test]
+    fn custom_deadline_propagates_to_tool_call_timeout() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            let (_server, mut lines, uri) = http_fixture(&["--stall-post"]).await;
+            let config = StreamableHttpClientTransportConfig::with_uri(uri)
+                .max_concurrent_requests(1)
+                .reinit_on_expired_session(false);
+            let transport = StreamableHttpClientTransport::with_client(
+                crate::http::BoundedHttpClient::new().unwrap(),
+                config,
+            );
+            let service = Cache::default()
+                .serve_with_lifecycle(transport, ClientLifecycleMode::Initialize)
+                .await
+                .unwrap();
+            let client = service.peer();
+            let custom = Duration::from_millis(120);
+            let stalled = timeout(Duration::from_secs(10), lines.next_line());
+            let (result, marker) = tokio::join!(
+                call_with_timeout(client, "do_stuff", Map::new(), custom),
+                stalled
+            );
+            assert_eq!(marker.unwrap().unwrap().as_deref(), Some("stalled"));
+            let error = result.err().expect("expected custom deadline timeout");
+            assert!(matches!(
+                error.downcast_ref::<ServiceError>(),
+                Some(ServiceError::Timeout { timeout }) if *timeout == custom
+            ));
+            service.cancel().await.unwrap();
         });
     }
 }
