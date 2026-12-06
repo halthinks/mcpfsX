@@ -34,13 +34,22 @@ pub(crate) struct BoundedHttpClient {
 }
 
 impl BoundedHttpClient {
+    #[allow(dead_code)]
     pub(crate) fn new() -> Result<Self, reqwest::Error> {
+        Self::new_with_offline(false)
+    }
+
+    pub(crate) fn new_with_offline(offline: bool) -> Result<Self, reqwest::Error> {
+        let mut builder = reqwest::Client::builder()
+            // Match the SDK's defaults. Redirects can disclose caller-supplied headers.
+            .pool_max_idle_per_host(0)
+            .redirect(reqwest::redirect::Policy::none());
+        if offline {
+            // Prevent ambient HTTP_PROXY/HTTPS_PROXY/ALL_PROXY from routing loopback traffic externally.
+            builder = builder.no_proxy();
+        }
         Ok(Self {
-            client: reqwest::Client::builder()
-                // Match the SDK's defaults. Redirects can disclose caller-supplied headers.
-                .pool_max_idle_per_host(0)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            client: builder.build()?,
             catalog: Arc::default(),
         })
     }

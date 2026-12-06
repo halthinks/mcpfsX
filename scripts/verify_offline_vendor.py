@@ -1,15 +1,18 @@
 #!/usr/bin/env python3
-"""Verify offline Cargo vendor directory completeness and SHA-256 file checksums against Cargo.lock."""
+"""Verify offline Cargo vendor directory completeness, symlink confinement, unlisted-file absence, and SHA-256 checksums."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
+import stat
 import tomllib
 
 CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+ALLOWED_VENDOR_META_FILES = frozenset({".cargo-checksum.json", ".cargo-ok"})
 
 
 def _sha256_file_bytes(path: Path) -> str:
@@ -21,6 +24,15 @@ def _sha256_file_bytes(path: Path) -> str:
                 break
             digest.update(chunk_bytes)
     return digest.hexdigest()
+
+
+def _validate_rel_crate_path(rel_file: str) -> PurePosixPath | None:
+    if not isinstance(rel_file, str) or not rel_file or rel_file.startswith("/") or "\\" in rel_file:
+        return None
+    pure = PurePosixPath(rel_file)
+    if any(part in ("", ".", "..") for part in pure.parts):
+        return None
+    return pure
 
 
 def verify_cargo_lock_vendor_dir(lockfile_path: Path, vendor_dirs: list[Path]) -> tuple[bool, dict[str, object]]:
@@ -103,20 +115,84 @@ def verify_cargo_lock_vendor_dir(lockfile_path: Path, vendor_dirs: list[Path]) -
         if not isinstance(files_map, dict):
             checksum_errors.append(f"{name}@{version}: missing files map in .cargo-checksum.json")
             continue
+
+        declared_rel_files: set[str] = set()
+        crate_failed = False
         for rel_file, expected_file_sha in sorted(files_map.items()):
             if not isinstance(rel_file, str) or not isinstance(expected_file_sha, str):
                 checksum_errors.append(f"{name}@{version}: invalid file checksum entry")
+                crate_failed = True
                 break
-            file_path = matched_dir / rel_file
-            if file_path.is_symlink() or not file_path.is_file():
-                checksum_errors.append(f"{name}@{version}: missing or symlinked file {rel_file}")
+            pure_rel = _validate_rel_crate_path(rel_file)
+            if pure_rel is None:
+                checksum_errors.append(f"{name}@{version}: path traversal or invalid path {rel_file!r}")
+                crate_failed = True
+                break
+            cursor = matched_dir
+            for part in pure_rel.parts[:-1]:
+                cursor = cursor / part
+                try:
+                    dir_st = os.lstat(cursor)
+                except OSError:
+                    checksum_errors.append(f"{name}@{version}: missing parent directory for {rel_file}")
+                    crate_failed = True
+                    break
+                if stat.S_ISLNK(dir_st.st_mode) or not stat.S_ISDIR(dir_st.st_mode):
+                    checksum_errors.append(f"{name}@{version}: symlink or non-directory parent on {rel_file}")
+                    crate_failed = True
+                    break
+            if crate_failed:
+                break
+            file_path = matched_dir / pure_rel
+            try:
+                file_st = os.lstat(file_path)
+            except OSError:
+                checksum_errors.append(f"{name}@{version}: missing file {rel_file}")
+                crate_failed = True
+                break
+            if stat.S_ISLNK(file_st.st_mode) or not stat.S_ISREG(file_st.st_mode):
+                checksum_errors.append(f"{name}@{version}: symlinked or non-regular file {rel_file}")
+                crate_failed = True
                 break
             actual_sha = _sha256_file_bytes(file_path)
             if actual_sha != expected_file_sha:
                 checksum_errors.append(f"{name}@{version}: file digest mismatch on {rel_file}")
+                crate_failed = True
                 break
+            declared_rel_files.add(pure_rel.as_posix())
             checked_file_count += 1
-        checked_package_count += 1
+
+        if crate_failed:
+            continue
+
+        # Walk matched_dir to reject any symlink or unlisted file (e.g. injected build.rs).
+        for dirpath, dirnames, filenames in os.walk(matched_dir, followlinks=False):
+            cur = Path(dirpath)
+            for dname in dirnames:
+                if os.path.islink(cur / dname):
+                    checksum_errors.append(f"{name}@{version}: unlisted symlink directory {dname}")
+                    crate_failed = True
+                    break
+            if crate_failed:
+                break
+            for fname in filenames:
+                cand = cur / fname
+                rel_cand = cand.relative_to(matched_dir).as_posix()
+                if os.path.islink(cand):
+                    checksum_errors.append(f"{name}@{version}: unlisted symlink file {rel_cand}")
+                    crate_failed = True
+                    break
+                if rel_cand in ALLOWED_VENDOR_META_FILES:
+                    continue
+                if rel_cand not in declared_rel_files:
+                    checksum_errors.append(f"{name}@{version}: unlisted file in vendored crate {rel_cand}")
+                    crate_failed = True
+                    break
+            if crate_failed:
+                break
+
+        if not crate_failed:
+            checked_package_count += 1
 
     ok = not missing_packages and not checksum_errors
     return ok, {

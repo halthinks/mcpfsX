@@ -5,7 +5,7 @@ set -euo pipefail
 source "$(dirname -- "$0")/../fuse.sh"
 
 mount_demo() {
-    exec "$driver" mount stdio:// "$1" -- python3 "$server"
+    exec "$driver" mount --offline stdio:// "$1" -- python3 "$server"
 }
 
 show_demo() {

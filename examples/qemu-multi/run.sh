@@ -5,7 +5,7 @@ set -euo pipefail
 source "$(dirname -- "$0")/../qemu.sh"
 
 start_backend() {
-    exec "$backend" --guest-helper /usr/local/bin/mcpfs --uid 0 --gid 0 "$1" \
+    exec "$backend" --guest-helper /usr/local/bin/mcpfs --uid 0 --gid 0 --offline "$1" \
         --server alpha stdio:// --command python3 "$server" --fixture-name alpha \
         --server beta stdio:// --command python3 "$server" --fixture-name beta
 }
